@@ -1,0 +1,32 @@
+name: API regression (Newman)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - collections/**
+      - .github/workflows/newman.yml
+  workflow_dispatch:
+
+jobs:
+  newman:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Use Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Run Newman
+        run: npx --yes newman@6 run collections/petstore-collection.json --reporters cli,json --reporter-json-export results/newman-report.json
+
+      - name: Upload JSON report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: newman-json-report
+          path: results/newman-report.json
