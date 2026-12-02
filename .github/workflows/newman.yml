@@ -1,6 +1,8 @@
 name: API regression (Newman)
 
 on:
+  schedule:
+    - cron: "0 7 * * 1"
   push:
     branches:
       - main
@@ -8,6 +10,12 @@ on:
       - collections/**
       - .github/workflows/newman.yml
   workflow_dispatch:
+    inputs:
+      jira_gate:
+        description: Check Jira for Ready for QA tickets before Newman
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,7 +27,119 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  jira-gate:
+    if: github.event_name == 'schedule' || github.event.inputs.jira_gate == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      run_newman: ${{ steps.gate.outputs.run_newman }}
+    steps:
+      - name: Check Jira and find Ready for QA tickets
+        id: gate
+        env:
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_BASE_URL: https://viktormuzikatester.atlassian.net
+        run: |
+          python3 - << 'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          email = os.environ.get("JIRA_EMAIL", "")
+          token = os.environ.get("JIRA_API_TOKEN", "")
+          base = os.environ["JIRA_BASE_URL"].rstrip("/")
+          if not email or not token:
+              print(
+                  "::error::JIRA_EMAIL and JIRA_API_TOKEN are required. "
+                  "The scheduled run fails instead of skipping the Jira check."
+              )
+              sys.exit(1)
+
+          def call(method, path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              request = urllib.request.Request(base + path, data=data, method=method)
+              password = f"{email}:{token}".encode()
+              import base64
+              request.add_header("Authorization", "Basic " + base64.b64encode(password).decode())
+              request.add_header("Accept", "application/json")
+              if payload is not None:
+                  request.add_header("Content-Type", "application/json")
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      return response.status, json.load(response)
+              except urllib.error.HTTPError as error:
+                  raw = error.read().decode("utf-8", "replace")
+                  try:
+                      parsed = json.loads(raw)
+                  except json.JSONDecodeError:
+                      parsed = {"raw": raw[:500]}
+                  return error.code, parsed
+
+          code, me = call("GET", "/rest/api/3/myself")
+          account_id = me.get("accountId") if isinstance(me, dict) else None
+          if code != 200 or not account_id:
+              print(
+                  "::error::Jira login is not a real user. "
+                  f"/rest/api/3/myself returned HTTP {code} and no accountId. "
+                  "Jira can answer anonymously with HTTP 200 and zero tickets. "
+                  "Check JIRA_EMAIL and JIRA_API_TOKEN."
+              )
+              sys.exit(1)
+
+          name = me.get("displayName") or me.get("emailAddress") or account_id
+          jql = 'project = SCRUM AND labels = api-testing AND status = "Ready for QA"'
+          issues = []
+          payload = {"jql": jql, "maxResults": 50, "fields": ["summary", "status"]}
+          while True:
+              code, page = call("POST", "/rest/api/3/search/jql", payload)
+              if code != 200 or not isinstance(page, dict):
+                  print(f"::error::Jira search failed with HTTP {code}.")
+                  sys.exit(1)
+              issues.extend(page.get("issues") or [])
+              next_token = page.get("nextPageToken")
+              if page.get("isLast", True) or not next_token:
+                  break
+              payload["nextPageToken"] = next_token
+
+          lines = [
+              "### Jira gate",
+              "",
+              f"Logged in as **{name}** (`{account_id}`).",
+              "",
+              f"JQL: `{jql}`",
+              "",
+              f"Found **{len(issues)}** ticket(s).",
+              "",
+          ]
+          if issues:
+              for issue in issues:
+                  key = issue.get("key") or issue.get("id") or "ticket"
+                  fields = issue.get("fields") or {}
+                  summary = fields.get("summary") or ""
+                  status = ((fields.get("status") or {}).get("name")) or ""
+                  lines.append(f"- [{key}]({base}/browse/{key}): {summary} ({status})")
+              lines.extend(["", "Newman will run."])
+              run_newman = "true"
+          else:
+              lines.append("No tickets are Ready for QA. Newman will not run.")
+              run_newman = "false"
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(lines) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"run_newman={run_newman}\n")
+          print(f"Jira login: {name} ({account_id})")
+          print(f"Ready for QA tickets: {len(issues)}")
+          PY
+
   newman:
+    needs: jira-gate
+    if: >-
+      always() &&
+      (needs.jira-gate.result == 'skipped' ||
+       (needs.jira-gate.result == 'success' && needs.jira-gate.outputs.run_newman == 'true'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -60,7 +180,10 @@ jobs:
 
   publish-report:
     needs: newman
-    if: always() && github.ref == 'refs/heads/main' && needs.newman.result != 'cancelled'
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      (needs.newman.result == 'success' || needs.newman.result == 'failure')
     runs-on: ubuntu-latest
     environment:
       name: github-pages
