@@ -9,6 +9,15 @@ on:
       - .github/workflows/newman.yml
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 jobs:
   newman:
     runs-on: ubuntu-latest
@@ -22,7 +31,12 @@ jobs:
           node-version: 20
 
       - name: Run Newman
-        run: npx --yes newman@6 run collections/petstore-collection.json --reporters cli,json --reporter-json-export results/newman-report.json
+        run: |
+          npm install --no-save newman@6 newman-reporter-htmlextra
+          npx newman run collections/petstore-collection.json \
+            --reporters cli,json,htmlextra \
+            --reporter-json-export results/newman-report.json \
+            --reporter-htmlextra-export reports/index.html
 
       - name: Upload JSON report
         if: always()
@@ -30,3 +44,28 @@ jobs:
         with:
           name: newman-json-report
           path: results/newman-report.json
+
+      - name: Upload HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: newman-html-report
+          path: reports/index.html
+
+      - name: Upload GitHub Pages artifact
+        if: always()
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: reports
+
+  publish-report:
+    needs: newman
+    if: always() && github.ref == 'refs/heads/main' && needs.newman.result != 'cancelled'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
